@@ -68,8 +68,11 @@ Input and output data are passed to/from the container using mounted directories
 
 ```bash
 /mlcube_io1
-   ┗ 00000.nii.gz
+   ┣ 00000.nii.gz
+   ┗ 00000_params   (optional)
 ```
+
+The optional directory `00000_params` can hold anything the model wants to keep besides the prediction, e.g. its fitted parameters. If present, it is saved as `growth_models/<model>/<model>_params` next to the prediction. Make it readable for all users, since containers usually run as root.
 
 ### Dockerfile example
 

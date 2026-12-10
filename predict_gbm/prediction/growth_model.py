@@ -7,6 +7,8 @@ from brats.utils.data_handling import InferenceSetup
 from predict_gbm.prediction.docker_funcs import run_container
 from predict_gbm.utils.constants import (
     DOCKER_OUTPUT_SCHEMA,
+    DOCKER_PARAMS_SCHEMA,
+    MODEL_PARAMS_SCHEMA,
     PREDICTION_OUTPUT_SCHEMA,
     GROWTH_MODEL_DIR,
 )
@@ -102,6 +104,10 @@ class TumorGrowthModel:
     def _process_output(self, tmp_outdir: Path, subject_id: str, outdir: Path) -> None:
         """Moves the output of the docker model to the specified directory.
 
+        Besides the prediction, a model may write its fitted parameters to a directory
+        (DOCKER_PARAMS_SCHEMA). If present, it is stored next to the prediction
+        (MODEL_PARAMS_SCHEMA), replacing the parameters of an earlier run.
+
         Args:
             tmp_outdir: Folder with the algorithm output
             subject_id: Subject ID of the output
@@ -113,6 +119,19 @@ class TumorGrowthModel:
         )
         prediction_outfile.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(docker_outfile, prediction_outfile)
+
+        docker_params_dir = tmp_outdir / DOCKER_PARAMS_SCHEMA.format(
+            subject_id=subject_id
+        )
+        if docker_params_dir.is_dir():
+            params_dir = MODEL_PARAMS_SCHEMA.format(
+                base_dir=outdir.resolve(), algo_id=self.algorithm
+            )
+            if params_dir.exists():
+                shutil.rmtree(params_dir)
+            # Copied instead of moved: the container may have written the files as root
+            shutil.copytree(docker_params_dir, params_dir)
+            logger.info(f"Saved model parameters to: {params_dir}")
 
     def predict_single(
         self,
