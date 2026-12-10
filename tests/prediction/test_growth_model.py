@@ -5,7 +5,11 @@ import nibabel as nib
 from pathlib import Path
 from tests.helpers import generate_mock_nifti
 from predict_gbm.prediction.growth_model import load_algorithms, TumorGrowthModel
-from predict_gbm.utils.constants import GROWTH_MODEL_DIR, PREDICTION_OUTPUT_SCHEMA
+from predict_gbm.utils.constants import (
+    GROWTH_MODEL_DIR,
+    MODEL_PARAMS_SCHEMA,
+    PREDICTION_OUTPUT_SCHEMA,
+)
 
 # Silence third-party warnings that clutter test output
 warnings.filterwarnings("ignore", category=UserWarning)
@@ -80,6 +84,35 @@ class TestTumorGrowthModel(unittest.TestCase):
         )
         self.assertTrue(expected.exists())
         self.assertFalse(docker_output.exists())
+        # a model without parameter output leaves no parameter directory
+        self.assertFalse(
+            MODEL_PARAMS_SCHEMA.format(base_dir=outdir, algo_id="test_model").exists()
+        )
+
+    def test_process_output_with_params(self):
+        tmp_outdir = self.temp_path / "tmp_out"
+        outdir = self.temp_path / "out"
+        subject_id = "00000"
+        params_dir = MODEL_PARAMS_SCHEMA.format(base_dir=outdir, algo_id="test_model")
+
+        # the second run must replace the parameters of the first one
+        for run, filename in enumerate(["first.json", "second.json"]):
+            docker_params_dir = tmp_outdir / f"{subject_id}_params"
+            docker_params_dir.mkdir(parents=True, exist_ok=True)
+            self._save_nifti(tmp_outdir / f"{subject_id}.nii.gz")
+            for stale in docker_params_dir.iterdir():
+                stale.unlink()
+            (docker_params_dir / filename).write_text(f'{{"run": {run}}}')
+            self.model._process_output(tmp_outdir, subject_id, outdir)
+
+            expected = PREDICTION_OUTPUT_SCHEMA.format(
+                base_dir=outdir, algo_id="test_model"
+            )
+            self.assertTrue(expected.exists())
+            self.assertEqual(
+                [f.name for f in params_dir.iterdir()], [filename]
+            )
+            self.assertEqual((params_dir / filename).read_text(), f'{{"run": {run}}}')
 
 
 if __name__ == "__main__":

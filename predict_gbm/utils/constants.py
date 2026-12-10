@@ -196,8 +196,13 @@ LONGITUDINAL_AFFINE_MAX_TRANSLATION_MM = 20.0
 
 # SCHEMATA - MODEL PREDICTIONS
 DOCKER_OUTPUT_SCHEMA = "{subject_id}.nii.gz"
+# Optional directory a growth model container writes its fitted parameters to
+DOCKER_PARAMS_SCHEMA = "{subject_id}_params"
 PREDICTION_OUTPUT_SCHEMA = (
     OUTPUT_BASE_SCHEMA / MODEL_OUTPUT_DIR / "{algo_id}" / "{algo_id}_pred.nii.gz"
+)
+MODEL_PARAMS_SCHEMA = (
+    OUTPUT_BASE_SCHEMA / MODEL_OUTPUT_DIR / "{algo_id}" / "{algo_id}_params"
 )
 MODEL_PLAN_SCHEMA = (
     OUTPUT_BASE_SCHEMA / MODEL_OUTPUT_DIR / "{algo_id}" / "{algo_id}_plan.nii.gz"
