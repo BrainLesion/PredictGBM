@@ -36,6 +36,17 @@ Stage 3  Registration of the reference exam to the pre-op exam, once per algorit
          -> <exam>/longitudinal/longitudinal_trafo_{dirac,syn}.nii.gz (exam -> pre-op, one
             dense field), recurrence_preop_{dirac,syn}.nii.gz,
             <name>_warped_longitudinal_{dirac,syn}.nii.gz
+Stage 4  Affine registration (as stage 1: ANTs "Affine" on t1c, no masks) of the reference
+         exam to the pre-op exam, and transformation of every exam to pre-op space with it,
+         once per variant of -variants. The variant names the exam-to-reference transform
+         that the affine continues (for the reference exam itself the variants are equal):
+         dirac_affine  dirac of stage 2, then the affine
+         syn_affine    syn of stage 2, then the affine
+         affine        affine of stage 1, then the affine
+         -> <reference exam>/longitudinal/longitudinal_trafo_affine.mat (reference -> pre-op),
+            <exam>/longitudinal/longitudinal_trafo_<variant>.nii.gz (exam -> pre-op, one
+            dense field), recurrence_preop_<variant>.nii.gz,
+            <name>_warped_longitudinal_<variant>.nii.gz
 
 <name> is t1, t1c, t2, flair, gm_pbmap, wm_pbmap, csf_pbmap, tumor_seg (in ses_03_space; in
 pre-op space the segmentation is recurrence_preop_*) and dose where the exam has a dose map.
@@ -50,7 +61,8 @@ tumor_seg_before_relabel.nii.gz, the derived masks are rewritten).
 
 Steps whose outputs exist are skipped unless -override is given; after recomputing a stage,
 rerun the later stages with -override. DIRAC runs on the GPU in the main process, the SyN
-registrations on the CPU in -workers processes with -threads threads each.
+registrations and the transformations of stage 4 on the CPU in -workers processes with
+-threads threads each.
 """
 
 import os
@@ -102,8 +114,11 @@ LABEL_PREOP = "preop"
 LABEL_POSTOP = "postop"
 LABEL_FOLLOWUP = "follow-up"
 
-STAGES = (0, 1, 2, 3)
+STAGES = (0, 1, 2, 3, 4)
 ALGORITHMS = ("dirac", "syn")
+# Stage 4: pre-op variants that end with the affine of the reference exam to pre-op, name ->
+# the exam-to-reference transform before it ("affine": stage 1, "dirac" / "syn": stage 2).
+AFFINE_PREOP_VARIANTS = {"dirac_affine": "dirac", "syn_affine": "syn", "affine": "affine"}
 # Modalities of both exams that drive the four-modality DIRAC registration.
 DIRAC_MODALITIES = ("t1", "t1c", "t2", "flair")
 LONGITUDINAL_TISSUES = ("gm", "wm", "csf")
@@ -145,6 +160,8 @@ PREOP_IMAGE_SCHEMA = (
     OUTPUT_BASE_SCHEMA / LONGITUDINAL_DIR / "{name}_warped_longitudinal_{algorithm}.nii.gz"
 )
 PREOP_SEG_SCHEMA = OUTPUT_BASE_SCHEMA / LONGITUDINAL_DIR / "recurrence_preop_{algorithm}.nii.gz"
+# Stage 4: ANTs affine of the reference exam to pre-op, in the reference exam only.
+PREOP_AFFINE_SCHEMA = OUTPUT_BASE_SCHEMA / LONGITUDINAL_DIR / "longitudinal_trafo_affine.mat"
 OLD_WARPED_PATTERN = "*_warped_longitudinal.nii.gz"
 
 CONFIG_STEP_RELABEL = "process_sailor_corrected_relabel"
@@ -278,12 +295,15 @@ def warp_exam(
     """
     fixed = ants.image_read(str(fixed_file))
     transformlist = [str(t) for t in transforms]
+    # Explicit: for [affine, field] ants.apply_transforms would invert the affine by default.
+    whichtoinvert = [False] * len(transformlist)
     with tempfile.TemporaryDirectory(prefix="process_sailor_corrected_") as tmpdir:
         for name, source_file in source_images(exam_dir).items():
             warped = ants.apply_transforms(
                 fixed=fixed,
                 moving=ants.image_read(str(source_file)),
                 transformlist=transformlist,
+                whichtoinvert=whichtoinvert,
                 interpolator="linear",
                 defaultvalue=0,
             )
@@ -294,6 +314,7 @@ def warp_exam(
             fixed=fixed.clone("unsigned int"),
             moving=ants.image_read(str(TUMORSEG_SCHEMA.format(base_dir=exam_dir))),
             transformlist=transformlist,
+            whichtoinvert=whichtoinvert,
             interpolator="nearestNeighbor",
         )
         tmp_file = Path(tmpdir) / outputs[SEG_NAME].name
@@ -311,6 +332,8 @@ def compose_transforms(
             fixed=ants.image_read(str(fixed_file)),
             moving=ants.image_read(str(moving_file)),
             transformlist=[str(t) for t in transforms],
+            # Explicit: for [affine, field] ants.apply_transforms would invert the affine.
+            whichtoinvert=[False] * len(transforms),
             compose=f"{tmpdir}/composed_",
         )
         move_into_place(Path(composed_file), out_file)
@@ -625,6 +648,92 @@ def compose_to_preop(
     )
 
 
+def register_preop_affine(reference_dir: Path, preop_dir: Path) -> None:
+    """Stage 4: affine registration of the reference exam to the pre-op exam on t1c, without
+    masks (the call of stage 1). Stores the ANTs affine in the reference exam."""
+    with tempfile.TemporaryDirectory(prefix="process_sailor_corrected_") as tmpdir:
+        reg = ants.registration(
+            fixed=ants.image_read(
+                str(MODALITY_STRIPPED_SCHEMA.format(base_dir=preop_dir, modality="t1c"))
+            ),
+            moving=ants.image_read(
+                str(MODALITY_STRIPPED_SCHEMA.format(base_dir=reference_dir, modality="t1c"))
+            ),
+            type_of_transform=AFFINE_TRANSFORM_TYPE,
+            outprefix=f"{tmpdir}/affine_",
+        )
+        check_affine_plausibility(*read_ants_affine_pre_to_post_mm(reg["fwdtransforms"][0]))
+        move_into_place(
+            Path(reg["fwdtransforms"][0]), PREOP_AFFINE_SCHEMA.format(base_dir=reference_dir)
+        )
+
+
+def reference_transform_file(exam_dir: Path, space_dir: str, reference_transform: str) -> Path:
+    """Exam-to-reference transform of an exam: the affine of stage 1 ("affine") or the
+    transform of an algorithm of stage 2."""
+    if reference_transform == "affine":
+        return SPACE_AFFINE_SCHEMA.format(base_dir=exam_dir, space_dir=space_dir)
+    return SPACE_TRAFO_SCHEMA.format(
+        base_dir=exam_dir, space_dir=space_dir, algorithm=reference_transform
+    )
+
+
+def affine_preop_exam(
+    exam_dir: Path,
+    reference_dir: Path,
+    preop_dir: Path,
+    space_dir: str,
+    variants: List[str],
+    override: bool,
+) -> List[str]:
+    """
+    Stage 4 for one exam (in a worker process): per variant, composes the exam-to-reference
+    transform of the variant with the affine of the reference exam to pre-op into the
+    exam-to-pre-op field (the affine alone for the reference exam) and transforms the exam
+    with it. Returns the labels of the failed variants.
+    """
+    failed: List[str] = []
+    is_reference = exam_dir == reference_dir
+    for variant in variants:
+        label = f"{exam_id(exam_dir)} {variant} to {preop_dir.name}"
+        reference_transform = AFFINE_PREOP_VARIANTS[variant]
+        try:
+            trafo_file = PREOP_TRAFO_SCHEMA.format(base_dir=exam_dir, algorithm=variant)
+            if override or not trafo_file.exists():
+                transforms = [PREOP_AFFINE_SCHEMA.format(base_dir=reference_dir)]
+                if not is_reference:
+                    transforms.append(
+                        reference_transform_file(exam_dir, space_dir, reference_transform)
+                    )
+                missing = [str(t) for t in transforms if not t.exists()]
+                if missing:
+                    raise FileNotFoundError(f"missing {', '.join(missing)}")
+                compose_transforms(
+                    fixed_file=MODALITY_STRIPPED_SCHEMA.format(base_dir=preop_dir, modality="t1c"),
+                    moving_file=MODALITY_STRIPPED_SCHEMA.format(base_dir=exam_dir, modality="t1c"),
+                    transforms=transforms,
+                    out_file=trafo_file,
+                )
+            info = {
+                "preop_transform": AFFINE_TRANSFORM_TYPE,
+                "preop_transform_registered_on": "t1c",
+            }
+            if not is_reference:
+                info = {"reference_transform": reference_transform, **info, "composed": True}
+            finish_preop(
+                info=info,
+                exam_dir=exam_dir,
+                preop_dir=preop_dir,
+                algorithm=variant,
+                via=None if is_reference else reference_dir.name,
+            )
+            logger.info(f"{label}: done.")
+        except Exception:
+            logger.exception(f"{label}: failed.")
+            failed.append(label)
+    return failed
+
+
 def old_registration_files(exam_dir: Path) -> List[Path]:
     """Results of the old registration to pre-op in <exam>/longitudinal (process_sailor.py)."""
     longitudinal_dir = RECURRENCE_SCHEMA.format(base_dir=exam_dir).parent
@@ -776,6 +885,8 @@ if __name__ == "__main__":
     # python scripts/process_sailor_corrected.py -dry_run
     # Single stages, patients, exams or algorithms:
     # python -u scripts/process_sailor_corrected.py -stages 1 2 -patients sub-23 -sessions ses-04 -algorithms syn
+    # Only the affine pre-op variants (CPU only), on top of the results of stages 1 and 2:
+    # nohup python -u scripts/process_sailor_corrected.py -stages 4 > tmp_process_sailor_corrected_stage4.out 2>&1 &
     parser = argparse.ArgumentParser()
     parser.add_argument("-cuda_device", type=str, default="0", help="GPU id to run DIRAC on.")
     parser.add_argument(
@@ -797,7 +908,8 @@ if __name__ == "__main__":
         default=list(STAGES),
         choices=STAGES,
         help="Stages to run (0: delete the old results, 1: affine to the reference exam, "
-        "2: dirac / syn to the reference exam, 3: reference exam to pre-op). Default: all.",
+        "2: dirac / syn to the reference exam, 3: reference exam to pre-op, 4: reference exam "
+        "to pre-op affinely). Default: all.",
     )
     parser.add_argument(
         "-algorithms",
@@ -806,6 +918,15 @@ if __name__ == "__main__":
         default=list(ALGORITHMS),
         choices=ALGORITHMS,
         help="Algorithms of stage 2 and 3. Default: both.",
+    )
+    parser.add_argument(
+        "-variants",
+        type=str,
+        nargs="+",
+        default=list(AFFINE_PREOP_VARIANTS),
+        choices=list(AFFINE_PREOP_VARIANTS),
+        help="Variants of stage 4, named <transform to the reference exam>_affine (affine: "
+        "affine to the reference exam, then affine to pre-op). Default: all.",
     )
     parser.add_argument(
         "-patients",
@@ -823,7 +944,10 @@ if __name__ == "__main__":
         "exam to pre-op is computed whenever an exam needs it. All exams if omitted.",
     )
     parser.add_argument(
-        "-workers", type=int, default=3, help="SyN registrations run in parallel (CPU)."
+        "-workers",
+        type=int,
+        default=3,
+        help="SyN registrations (stage 2, 3) or exams (stage 4) processed in parallel (CPU).",
     )
     parser.add_argument("-threads", type=int, default=8, help="ANTs threads per process.")
     parser.add_argument(
@@ -851,6 +975,7 @@ if __name__ == "__main__":
     session_labels = read_session_labels(session_labels_file)
     stages = sorted(set(args.stages))
     algorithms = [a for a in ALGORITHMS if a in args.algorithms]
+    variants = [v for v in AFFINE_PREOP_VARIANTS if v in args.variants]
 
     patient_ids = sorted(
         d.name for d in data_dir.iterdir() if d.is_dir() and d.name in session_labels
@@ -876,8 +1001,8 @@ if __name__ == "__main__":
             f"{', '.join(d.name for d in patient.moving_dirs)}."
         )
     logger.info(
-        f"Stages {stages}, algorithms {algorithms}, {args.workers} SyN workers with "
-        f"{args.threads} threads each{', dry run' if args.dry_run else ''}."
+        f"Stages {stages}, algorithms {algorithms}, variants {variants}, {args.workers} workers "
+        f"with {args.threads} threads each{', dry run' if args.dry_run else ''}."
     )
 
     failed: List[str] = []
@@ -1056,6 +1181,69 @@ if __name__ == "__main__":
                     except Exception:
                         logger.exception(f"{label}: failed.")
                         failed.append(label)
+
+    if 4 in stages:
+        logger.info("Stage 4: affine registration of the reference exam to pre-op.")
+        for patient in patients:
+            label = f"{exam_id(patient.reference_dir)} affine to {patient.preop_dir.name}"
+            affine_file = PREOP_AFFINE_SCHEMA.format(base_dir=patient.reference_dir)
+            # Recomputed with -override unless -sessions excludes the reference exam.
+            if affine_file.exists() and not (args.override and selected(patient.reference_dir)):
+                logger.info(f"{label}: already done, skipping.")
+                continue
+            logger.info(f"{label}: {'would be computed' if args.dry_run else 'registering'}.")
+            if args.dry_run:
+                continue
+            try:
+                register_preop_affine(patient.reference_dir, patient.preop_dir)
+            except Exception:
+                logger.exception(f"{label}: registration failed.")
+                failed.append(label)
+
+        logger.info("Stage 4: transforming the exams to pre-op with the affine.")
+        tasks: Dict[str, dict] = {}
+        for patient in patients:
+            for exam_dir in [patient.reference_dir] + patient.moving_dirs:
+                if not selected(exam_dir):
+                    continue
+                todo = []
+                for variant in variants:
+                    trafo_file = PREOP_TRAFO_SCHEMA.format(base_dir=exam_dir, algorithm=variant)
+                    outputs = preop_outputs(exam_dir, variant).values()
+                    if trafo_file.exists() and all_exist(outputs) and not args.override:
+                        logger.info(f"{exam_id(exam_dir)} {variant}: already done, skipping.")
+                        continue
+                    todo.append(variant)
+                if todo:
+                    tasks[f"{exam_id(exam_dir)} {', '.join(todo)} to {patient.preop_dir.name}"] = {
+                        "exam_dir": exam_dir,
+                        "reference_dir": patient.reference_dir,
+                        "preop_dir": patient.preop_dir,
+                        "space_dir": patient.space_dir,
+                        "variants": todo,
+                        "override": args.override,
+                    }
+        logger.info(
+            f"Stage 4: {sum(len(t['variants']) for t in tasks.values())} transformations of "
+            f"{len(tasks)} exams{' (dry run)' if args.dry_run else ''}."
+        )
+        if args.dry_run:
+            for label in tasks:
+                logger.info(f"{label}: would be computed.")
+        elif tasks:
+            with ProcessPoolExecutor(
+                max_workers=args.workers, mp_context=multiprocessing.get_context("spawn")
+            ) as pool:
+                futures = {
+                    pool.submit(affine_preop_exam, **kwargs): label
+                    for label, kwargs in tasks.items()
+                }
+                for future in as_completed(futures):
+                    try:
+                        failed += future.result()
+                    except Exception:
+                        logger.exception(f"{futures[future]}: failed.")
+                        failed.append(futures[future])
 
     if failed:
         logger.error(f"Finished with {len(failed)} failures: {', '.join(failed)}")
