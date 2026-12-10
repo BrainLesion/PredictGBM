@@ -89,6 +89,7 @@ import numpy as np
 import openpyxl
 from loguru import logger
 from matplotlib.colors import ListedColormap
+from matplotlib.lines import Line2D
 from matplotlib.patches import Patch, Rectangle
 from matplotlib.transforms import Bbox, ScaledTranslation, Transform
 from nibabel.orientations import apply_orientation, axcodes2ornt, io_orientation, ornt_transform
@@ -161,6 +162,10 @@ PANEL_GAP_INCHES = 0.08  # between the panels of a row and between rows
 MARGIN_INCHES = 0.15
 LEGEND_INCHES = 0.35  # band of the colour legend (above the titles and below the last row)
 TITLE_INCHES = 0.35  # band of the column titles
+GROUP_GAP_INCHES = 0.3  # extra gap between two panel groups
+GROUP_TITLE_INCHES = 0.45  # band of the panel-group headings above the column titles
+GROUP_TITLE_FONT_SIZE = 14
+SESSION_LABEL_COLOR = "0.25"  # session ids of the volume panel when it holds several curves
 ROW_LABEL_INCHES = 0.55  # band of the rotated session label left of the first panel
 SECTION_GAP_INCHES = 0.25
 NOTES_TITLE_INCHES = 0.3
@@ -175,6 +180,9 @@ FORM_COLUMN_INCHES = 1.6  # tick-box column left of each image row; must hold th
 CHECKBOX_INCHES = 0.22
 FORM_LABEL = "Segmentation:"
 SEGMENTATION_OPTIONS = ("Good", "Fake enhancing", "Fake necrotic", "Other", "Unsure")
+# Ratings of a session, below each other in its tick-box column: (label, field key, options).
+RATINGS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = ((FORM_LABEL, "segmentation", SEGMENTATION_OPTIONS),)
+FORM_RATING_GAP_INCHES = 0.15  # extra distance between two ratings
 FORM_LINE_PITCH_INCHES = 0.32  # vertical distance between the label and the option lines
 FORM_INDENT_INCHES = 0.05
 CHECKBOX_TEXT_GAP_INCHES = 0.08
@@ -260,6 +268,21 @@ class TreatmentEvents:
 
 
 @dataclass
+class PanelGroup:
+    """A block of image columns of the figure and its core-volume curve: per view a plain and
+    an overlaid panel of rows (one per drawn session, in the figure's row order). title heads
+    the block (every group of a figure has one or none has); curve_label, curve_color and
+    curve_style are the group's curve in the volume panel."""
+
+    rows: Sequence[Row]
+    views: Sequence[str] = VIEWS
+    title: Optional[str] = None
+    curve_label: str = CORE_CURVE_LABEL
+    curve_color: Tuple[float, ...] = CORE_CURVE_COLOR
+    curve_style: str = "o-"
+
+
+@dataclass
 class FormField:
     """A PDF annotation: kind 'checkbox' or 'text' (form widgets, name = field name) or
     'link' (a video button, name = file name of the video), and its rectangle in PDF points
@@ -273,25 +296,35 @@ class FormField:
 @dataclass(frozen=True)
 class Layout:
     """Positions of the figure parts in inches from the bottom left: from the top the colour
-    legend, the column titles, the image rows (tick-box column, session label, the panels,
-    the video buttons if ``buttons``), the legend again, the notes box with its title and the
-    volume panel (its legend, the axes, the x label)."""
+    legend, the panel-group headings if ``group_titles``, the column titles, the image rows
+    (tick-box column, session label, the panels of every panel group with GROUP_GAP_INCHES
+    between two groups, the video buttons if ``buttons`` in a column ``button_column`` wide),
+    the legend again, the notes box with its title and the volume panel (its legend, the
+    axes, the x label). ``group_panels`` holds the number of panels of every group."""
 
     n_row: int
     buttons: bool = True
+    group_panels: Tuple[int, ...] = (2 * len(VIEWS),)
+    group_titles: bool = False
+    button_column: float = BUTTON_COLUMN_INCHES
+
+    @property
+    def n_panel(self) -> int:
+        return sum(self.group_panels)
 
     @property
     def width(self) -> float:
-        n_panel = 2 * len(VIEWS)
+        n_panel = self.n_panel
         width = 2 * MARGIN_INCHES + FORM_COLUMN_INCHES + ROW_LABEL_INCHES + n_panel * PANEL_INCHES + (n_panel - 1) * PANEL_GAP_INCHES
+        width += (len(self.group_panels) - 1) * GROUP_GAP_INCHES
         if self.buttons:
-            width += PANEL_GAP_INCHES + BUTTON_COLUMN_INCHES
+            width += PANEL_GAP_INCHES + self.button_column
         return width
 
     @property
     def button_left(self) -> float:
         """Left edge of the video-button column."""
-        return self.panel_left(2 * len(VIEWS) - 1) + PANEL_INCHES + PANEL_GAP_INCHES
+        return self.panel_left(self.n_panel - 1) + PANEL_INCHES + PANEL_GAP_INCHES
 
     @property
     def notes_bottom(self) -> float:
@@ -314,16 +347,28 @@ class Layout:
         return self.rows_bottom + self.n_row * PANEL_INCHES + (self.n_row - 1) * PANEL_GAP_INCHES
 
     @property
+    def group_title_bottom(self) -> float:
+        """Bottom edge of the band of the panel-group headings."""
+        return self.rows_top + TITLE_INCHES
+
+    @property
     def top_legend_center(self) -> float:
-        return self.rows_top + TITLE_INCHES + LEGEND_INCHES / 2
+        return self.group_title_bottom + (GROUP_TITLE_INCHES if self.group_titles else 0.0) + LEGEND_INCHES / 2
 
     @property
     def height(self) -> float:
         return self.top_legend_center + LEGEND_INCHES / 2 + MARGIN_INCHES
 
     def panel_left(self, k: int) -> float:
-        """Left edge of panel k (0 = first) of a row."""
-        return MARGIN_INCHES + FORM_COLUMN_INCHES + ROW_LABEL_INCHES + k * (PANEL_INCHES + PANEL_GAP_INCHES)
+        """Left edge of panel k (0 = first, counted across the groups) of a row."""
+        groups_before = sum(1 for end in np.cumsum(self.group_panels)[:-1] if k >= end)
+        left = MARGIN_INCHES + FORM_COLUMN_INCHES + ROW_LABEL_INCHES + k * (PANEL_INCHES + PANEL_GAP_INCHES)
+        return left + groups_before * GROUP_GAP_INCHES
+
+    def group_span(self, g: int) -> Tuple[float, float]:
+        """Left and right edge of panel group g."""
+        first = sum(self.group_panels[:g])
+        return self.panel_left(first), self.panel_left(first + self.group_panels[g] - 1) + PANEL_INCHES
 
     def axes(self, fig: plt.Figure, x0: float, y0: float, width: float, height: float) -> plt.Axes:
         """An axes at the given inch rectangle (x0, y0 = bottom left)."""
@@ -706,9 +751,10 @@ def slice_text(view: str, center: Tuple[int, int, int]) -> str:
     return f"{'xyz'[VIEW_INDEX[view]]}={center[VIEW_INDEX[view]]}"
 
 
-def field_name(session: Session, option: str) -> str:
-    """Checkbox field name of a session's option, e.g. ses-20210303_segmentation_fake_enhancing."""
-    return f"{session.id}_segmentation_{option.lower().replace(' ', '_')}"
+def field_name(session: Session, option: str, key: str = RATINGS[0][1]) -> str:
+    """Checkbox field name of a session's option of the rating with the field key, e.g.
+    ses-20210303_segmentation_fake_enhancing."""
+    return f"{session.id}_{key}_{option.lower().replace(' ', '_')}"
 
 
 def points_bbox(fig: plt.Figure, bbox: Bbox) -> Tuple[float, float, float, float]:
@@ -737,30 +783,37 @@ def clipped_texts(fig: plt.Figure, ax: plt.Axes, tolerance: float = 0.5) -> List
     return clipped
 
 
-def draw_form_column(fig: plt.Figure, ax: plt.Axes) -> None:
-    """The tick-box column of a session, left of its images: the label and one square per
-    option with its name below each other, in inches from the axes' left edge and centred
-    vertically (the squares, in option order, become the checkbox widgets in
-    ``widget_fields``). The texts are clipped to the axes so that they do not take part in
+def draw_form_column(
+    fig: plt.Figure, ax: plt.Axes, ratings: Sequence[Tuple[str, str, Sequence[str]]] = RATINGS
+) -> None:
+    """The tick-box column of a session, left of its images: per rating (label, field key,
+    options) the label and one square per option with its name below each other, the ratings
+    below each other FORM_RATING_GAP_INCHES apart, in inches from the axes' left edge and
+    centred vertically (the squares, in rating and option order, become the checkbox widgets
+    in ``widget_fields``). The texts are clipped to the axes so that they do not take part in
     the layout; ``clipped_texts`` reports the ones a too narrow column cuts off."""
     ax.set_axis_off()
     trans = inches_from(fig, ax, 0.0, 0.5)
-    block = FORM_LINE_PITCH_INCHES * (1 + len(SEGMENTATION_OPTIONS))
-    y = (block - FORM_LINE_PITCH_INCHES) / 2  # centre of the label line
-    ax.text(
-        FORM_INDENT_INCHES, y, FORM_LABEL, transform=trans, clip_on=True,
-        fontsize=FORM_FONT_SIZE, fontweight="bold", va="center", ha="left",
-    )
-    for option in SEGMENTATION_OPTIONS:
-        y -= FORM_LINE_PITCH_INCHES
-        ax.add_patch(Rectangle(
-            (FORM_INDENT_INCHES, y - CHECKBOX_INCHES / 2), CHECKBOX_INCHES, CHECKBOX_INCHES, transform=trans,
-            fill=False, linewidth=FORM_LINE_WIDTH, edgecolor="black",
-        ))
+    block = FORM_LINE_PITCH_INCHES * sum(1 + len(options) for _, _, options in ratings)
+    block += FORM_RATING_GAP_INCHES * (len(ratings) - 1)
+    y = (block - FORM_LINE_PITCH_INCHES) / 2  # centre of the first label line
+    for index, (label, _, options) in enumerate(ratings):
+        if index:
+            y -= FORM_LINE_PITCH_INCHES + FORM_RATING_GAP_INCHES
         ax.text(
-            FORM_INDENT_INCHES + CHECKBOX_INCHES + CHECKBOX_TEXT_GAP_INCHES, y, option, transform=trans, clip_on=True,
-            fontsize=FORM_FONT_SIZE, va="center", ha="left",
+            FORM_INDENT_INCHES, y, label, transform=trans, clip_on=True,
+            fontsize=FORM_FONT_SIZE, fontweight="bold", va="center", ha="left",
         )
+        for option in options:
+            y -= FORM_LINE_PITCH_INCHES
+            ax.add_patch(Rectangle(
+                (FORM_INDENT_INCHES, y - CHECKBOX_INCHES / 2), CHECKBOX_INCHES, CHECKBOX_INCHES, transform=trans,
+                fill=False, linewidth=FORM_LINE_WIDTH, edgecolor="black",
+            ))
+            ax.text(
+                FORM_INDENT_INCHES + CHECKBOX_INCHES + CHECKBOX_TEXT_GAP_INCHES, y, option, transform=trans, clip_on=True,
+                fontsize=FORM_FONT_SIZE, va="center", ha="left",
+            )
 
 
 def draw_notes_box(ax: plt.Axes) -> None:
@@ -772,25 +825,46 @@ def draw_notes_box(ax: plt.Axes) -> None:
     ax.set_title(NOTES_TITLE, loc="left", fontsize=FORM_FONT_SIZE, fontweight="bold")
 
 
-def draw_button_row(fig: plt.Figure, ax: plt.Axes, row: Row) -> None:
-    """The video buttons of a row side by side, right of its panels, in inches from the axes'
-    left edge and centred vertically (the Rectangle patches, in the order of row.videos, get
-    the link annotations in ``widget_fields``); a grey note where the exam has no diffusion
-    image."""
+def button_column_inches(button_grid: Optional[Tuple[int, float]]) -> float:
+    """Width of the video-button column: BUTTON_COLUMN_INCHES, or the one that holds the
+    lines of a button grid (buttons per line, button width in inches)."""
+    if button_grid is None:
+        return BUTTON_COLUMN_INCHES
+    per_line, width = button_grid
+    return 2 * BUTTON_INDENT_INCHES + per_line * width + (per_line - 1) * BUTTON_GAP_INCHES
+
+
+def draw_button_row(
+    fig: plt.Figure,
+    ax: plt.Axes,
+    row: Row,
+    diffusion_note: bool = True,
+    button_grid: Optional[Tuple[int, float]] = None,
+) -> None:
+    """The video buttons of a row right of its panels, in inches from the axes' left edge and
+    centred vertically: side by side, BUTTON_WIDTH_INCHES wide, or with button_grid (buttons
+    per line, button width in inches) in lines below each other (the Rectangle patches, in
+    the order of row.videos, get the link annotations in ``widget_fields``); with
+    diffusion_note a grey note where the exam has no diffusion image."""
     ax.set_axis_off()
     trans = inches_from(fig, ax, 0.0, 0.5)
+    per_line, width = button_grid if button_grid is not None else (max(len(row.videos), 1), BUTTON_WIDTH_INCHES)
+    n_line = -(-len(row.videos) // per_line)
     x = BUTTON_INDENT_INCHES
-    for label, _ in row.videos.values():
+    for index, (label, _) in enumerate(row.videos.values()):
+        line, column = divmod(index, per_line)
+        x = BUTTON_INDENT_INCHES + column * (width + BUTTON_GAP_INCHES)
+        y = ((n_line - 1) / 2 - line) * (BUTTON_HEIGHT_INCHES + BUTTON_GAP_INCHES)
         ax.add_patch(Rectangle(
-            (x, -BUTTON_HEIGHT_INCHES / 2), BUTTON_WIDTH_INCHES, BUTTON_HEIGHT_INCHES, transform=trans,
+            (x, y - BUTTON_HEIGHT_INCHES / 2), width, BUTTON_HEIGHT_INCHES, transform=trans,
             facecolor="white", edgecolor=BUTTON_COLOR, linewidth=FORM_LINE_WIDTH,
         ))
         ax.text(
-            x + BUTTON_WIDTH_INCHES / 2, 0.0, BUTTON_LABEL.format(label=label), transform=trans, clip_on=True,
+            x + width / 2, y, BUTTON_LABEL.format(label=label), transform=trans, clip_on=True,
             color=BUTTON_COLOR, fontsize=BUTTON_FONT_SIZE, ha="center", va="center",
         )
-        x += BUTTON_WIDTH_INCHES + BUTTON_GAP_INCHES
-    if len(row.videos) == len(VIDEO_KINDS):
+        x += width + BUTTON_GAP_INCHES
+    if diffusion_note and len(row.videos) == len(VIDEO_KINDS):
         ax.text(
             x, 0.0, NO_DIFFUSION_TEXT, transform=trans, clip_on=True, color="grey",
             fontsize=BUTTON_FONT_SIZE - 1, ha="left", va="center",
@@ -953,14 +1027,43 @@ def render(
     events: Optional[TreatmentEvents],
     yscale: Optional[Tuple[float, float]] = None,
     link_kind: Optional[str] = None,
+    diffusion_note: bool = True,
+    groups: Optional[Sequence[PanelGroup]] = None,
+    button_grid: Optional[Tuple[int, float]] = None,
+    ratings: Sequence[Tuple[str, str, Sequence[str]]] = RATINGS,
 ) -> int:
     """The figure of one modality at the inch positions of ``Layout``: the colour legend,
     the slice grid with a tick-box column per session and, with link_kind (VIDEO_LINK_KINDS)
-    and videos in the rows, the video buttons right of it, the legend again, the notes box
-    and the core-volume panel; returns the number of annotations added."""
+    and videos in the rows, the video buttons right of it (with diffusion_note the note of
+    ``draw_button_row`` for exams without a diffusion video; button_grid as there), the
+    legend again, the notes box and the core-volume panel; returns the number of annotations
+    added. rows name the sessions, their days and their videos. groups are the blocks of
+    image columns with a core-volume curve each (default: one untitled block of the rows'
+    VIEWS); every group holds one row per session of rows. ratings are the tick-box ratings of
+    a session (``draw_form_column``)."""
+    groups = list(groups) if groups else [PanelGroup(rows)]
+    for group in groups:
+        if [r.session.id for r in group.rows] != [r.session.id for r in rows]:
+            raise ValueError(f"{outfile.name}: a panel group's rows are not the sessions of the figure's rows.")
+    titled = [group.title is not None for group in groups]
+    if any(titled) and not all(titled):
+        raise ValueError(f"{outfile.name}: either every panel group has a title or none has.")
     buttons = link_kind is not None and any(row.videos for row in rows)
-    layout = Layout(len(rows), buttons)
+    layout = Layout(
+        len(rows), buttons, tuple(2 * len(group.views) for group in groups), all(titled), button_column_inches(button_grid)
+    )
     fig = plt.figure(figsize=(layout.width, layout.height))
+    if layout.group_titles:
+        for g, group in enumerate(groups):
+            left, right = layout.group_span(g)
+            fig.text(
+                (left + right) / 2 / layout.width, (layout.group_title_bottom + GROUP_TITLE_INCHES / 2) / layout.height,
+                group.title, ha="center", va="center", fontsize=GROUP_TITLE_FONT_SIZE, fontweight="bold",
+            )
+            fig.add_artist(Line2D(
+                [left / layout.width, right / layout.width], [layout.group_title_bottom / layout.height] * 2,
+                transform=fig.transFigure, color="black", linewidth=FORM_LINE_WIDTH,
+            ))
     handles = [Patch(color=c, label=l) for c, l in zip(SEG_COLORS[1:], SEG_LABELS)]
     for y in (layout.top_legend_center, layout.bottom_legend_center):
         fig.legend(
@@ -979,40 +1082,48 @@ def render(
         y0 = layout.row_bottom(i)
         form_axes.append(layout.axes(fig, MARGIN_INCHES, y0, FORM_COLUMN_INCHES, PANEL_INCHES))
         if buttons:
-            button_axes.append(layout.axes(fig, layout.button_left, y0, BUTTON_COLUMN_INCHES, PANEL_INCHES))
-        for j, view in enumerate(VIEWS):
-            plain = layout.axes(fig, layout.panel_left(2 * j), y0, PANEL_INCHES, PANEL_INCHES)
-            overlaid = layout.axes(fig, layout.panel_left(2 * j + 1), y0, PANEL_INCHES, PANEL_INCHES)
-            for ax in (plain, overlaid):
-                ax.imshow(row.slices[modality][view], cmap="gray", vmin=0.0, vmax=row.vmax[modality], interpolation="none")
-                ax.set_xticks([])
-                ax.set_yticks([])
-                for spine in ax.spines.values():
-                    spine.set_visible(False)
-            overlaid.imshow(
-                row.overlays[view], cmap=SEG_CMAP, vmin=-0.5, vmax=len(SEG_COLORS) - 0.5,
-                alpha=SEGMENTATION_ALPHA, interpolation="none",
-            )
-            plain.text(
-                0.02, 0.02, slice_text(view, row.center), transform=plain.transAxes, color="white", fontsize=9, va="bottom"
-            )
-            if i == 0:
-                plain.set_title(f"{view} {name}", fontsize=12, fontweight="bold", pad=8)
-                overlaid.set_title(f"{view} {name} + segmentation", fontsize=12, fontweight="bold", pad=8)
-            if j == 0:
-                plain.set_ylabel(f"{row.session.id}\n{row.session.timepoint} (day {row.day})", fontsize=12, fontweight="bold")
+            button_axes.append(layout.axes(fig, layout.button_left, y0, layout.button_column, PANEL_INCHES))
+        k = 0  # panel index across the groups
+        for group in groups:
+            shown = group.rows[i]
+            for view in group.views:
+                plain = layout.axes(fig, layout.panel_left(k), y0, PANEL_INCHES, PANEL_INCHES)
+                overlaid = layout.axes(fig, layout.panel_left(k + 1), y0, PANEL_INCHES, PANEL_INCHES)
+                for ax in (plain, overlaid):
+                    ax.imshow(shown.slices[modality][view], cmap="gray", vmin=0.0, vmax=shown.vmax[modality], interpolation="none")
+                    ax.set_xticks([])
+                    ax.set_yticks([])
+                    for spine in ax.spines.values():
+                        spine.set_visible(False)
+                overlaid.imshow(
+                    shown.overlays[view], cmap=SEG_CMAP, vmin=-0.5, vmax=len(SEG_COLORS) - 0.5,
+                    alpha=SEGMENTATION_ALPHA, interpolation="none",
+                )
+                plain.text(
+                    0.02, 0.02, slice_text(view, shown.center), transform=plain.transAxes, color="white", fontsize=9, va="bottom"
+                )
+                if i == 0:
+                    plain.set_title(f"{view} {name}", fontsize=12, fontweight="bold", pad=8)
+                    overlaid.set_title(f"{view} {name} + segmentation", fontsize=12, fontweight="bold", pad=8)
+                if k == 0:
+                    plain.set_ylabel(f"{row.session.id}\n{row.session.timepoint} (day {row.day})", fontsize=12, fontweight="bold")
+                k += 2
     notes_ax = layout.axes(fig, MARGIN_INCHES, layout.notes_bottom, layout.width - 2 * MARGIN_INCHES, NOTES_INCHES)
     bottom = layout.axes(
         fig, MARGIN_INCHES + VOLUME_YLABEL_INCHES, MARGIN_INCHES + VOLUME_XLABEL_INCHES,
         layout.width - 2 * MARGIN_INCHES - VOLUME_YLABEL_INCHES, VOLUME_PANEL_INCHES - VOLUME_XLABEL_INCHES - VOLUME_LEGEND_INCHES,
     )
     days = [row.day for row in rows]
-    volumes = [row.core_ml for row in rows]
-    bottom.plot(days, volumes, "o-", color=CORE_CURVE_COLOR, markersize=6, label=CORE_CURVE_LABEL)
-    for row in rows:
+    for group in groups:
+        bottom.plot(
+            days, [r.core_ml for r in group.rows], group.curve_style, color=group.curve_color, markersize=6,
+            label=group.curve_label,
+        )
+    label_color = groups[0].curve_color if len(groups) == 1 else SESSION_LABEL_COLOR
+    for i, row in enumerate(rows):  # the session id above the highest curve
         bottom.annotate(
-            row.session.id, (row.day, row.core_ml), xytext=(0, 7), textcoords="offset points",
-            ha="center", va="bottom", fontsize=8, color=CORE_CURVE_COLOR,
+            row.session.id, (row.day, max(group.rows[i].core_ml for group in groups)), xytext=(0, 7),
+            textcoords="offset points", ha="center", va="bottom", fontsize=8, color=label_color,
         )
     low, high = bottom.get_ylim()
     bottom.set_ylim(low, high + 0.08 * (high - low))  # room for the label above the highest point
@@ -1028,15 +1139,15 @@ def render(
     bottom.grid(alpha=0.3)
     bottom.legend(fontsize=9, loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=5, frameon=False)
     for ax in form_axes:
-        draw_form_column(fig, ax)
+        draw_form_column(fig, ax, ratings)
     for ax, row in zip(button_axes, rows):
-        draw_button_row(fig, ax, row)
+        draw_button_row(fig, ax, row, diffusion_note, button_grid)
     draw_notes_box(notes_ax)
     fig.savefig(str(outfile), format="pdf")
     clipped = [t for ax in form_axes + button_axes for t in clipped_texts(fig, ax)]
     if clipped:
         logger.warning(f"{outfile.name}: {len(clipped)} form / button text(s) cut off by their column width, e.g. '{clipped[0]}'.")
-    fields = widget_fields(fig, form_axes, button_axes, notes_ax, rows)
+    fields = widget_fields(fig, form_axes, button_axes, notes_ax, rows, ratings)
     plt.close(fig)
     attachments = {video_file.name: video_file for row in rows for _, video_file in row.videos.values()}
     add_form_fields(outfile, fields, link_kind if buttons else None, attachments)
@@ -1048,15 +1159,19 @@ def widget_fields(
     button_axes: Sequence[plt.Axes],
     notes_ax: plt.Axes,
     rows: Sequence[Row],
+    ratings: Sequence[Tuple[str, str, Sequence[str]]] = RATINGS,
 ) -> List[FormField]:
     """The annotation rectangles of the drawn outlines: every Rectangle patch of a form column
-    is a checkbox (option order), every one of a button row a video link (order of
-    row.videos), the notes axes the text field."""
+    is a checkbox (rating and option order of ratings), every one of a button row a video
+    link (order of row.videos), the notes axes the text field."""
     fields: List[FormField] = []
+    names = [(key, option) for _, key, options in ratings for option in options]
     for ax, row in zip(form_axes, rows):
         boxes = [p for p in ax.patches if isinstance(p, Rectangle)]
-        for option, box in zip(SEGMENTATION_OPTIONS, boxes):
-            fields.append(FormField("checkbox", field_name(row.session, option), points_bbox(fig, box.get_window_extent())))
+        if len(boxes) != len(names):
+            raise ValueError(f"{row.session.id}: {len(boxes)} tick boxes drawn for {len(names)} rating options.")
+        for (key, option), box in zip(names, boxes):
+            fields.append(FormField("checkbox", field_name(row.session, option, key), points_bbox(fig, box.get_window_extent())))
     for ax, row in zip(button_axes, rows):
         boxes = [p for p in ax.patches if isinstance(p, Rectangle)]
         for (_, video_file), box in zip(row.videos.values(), boxes):

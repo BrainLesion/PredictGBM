@@ -73,6 +73,15 @@ SESSION_LABELS_FILENAME = "session_labels.tsv"
 LONGITUDINAL_TISSUES = ("gm", "wm", "csf")
 # Modalities of both exams that drive the four-modality DIRAC longitudinal registration.
 DIRAC_MODALITIES = ("t1", "t1c", "t2", "flair")
+# Longitudinal (followup-to-preop) registration algorithm, the registration_algorithm of
+# register_recurrence ("dirac", "syn", "affine" or "rigid"), per patient ("<patient>") or per
+# exam ("<patient>/<exam>", which takes precedence); everything not listed uses
+# DEFAULT_LONGITUDINAL_ALGORITHM (see longitudinal_algorithm).
+# sub-23: DIRAC inflates the small enhancing tumor of the followup exams to match the preop
+# one, so they are registered with the ANTs affine (fitted on t1c, no masks) instead. The
+# postop exam (ses-02) stays on DIRAC, which aligns it better than the affine.
+DEFAULT_LONGITUDINAL_ALGORITHM = "dirac"
+LONGITUDINAL_ALGORITHMS: Dict[str, str] = {"sub-23": "affine", "sub-23/ses-02": "dirac"}
 
 # Alternative tumor segmentation of the postop exams with the BraTS 2024 post-treatment
 # algorithm (-brats24_postop). The BraTS25 pre-and-post algorithm used by the pipeline tends
@@ -189,11 +198,23 @@ def process_exam(
         )
 
 
+def longitudinal_algorithm(patient_id: str, dir_name: str) -> str:
+    """
+    Longitudinal registration algorithm of an exam: its own entry "<patient>/<exam>" of
+    LONGITUDINAL_ALGORITHMS, else the patient's entry, else DEFAULT_LONGITUDINAL_ALGORITHM.
+    """
+    return LONGITUDINAL_ALGORITHMS.get(
+        f"{patient_id}/{dir_name}",
+        LONGITUDINAL_ALGORITHMS.get(patient_id, DEFAULT_LONGITUDINAL_ALGORITHM),
+    )
+
+
 def dirac_modality_files(preop_outdir: Path, exam_outdir: Path) -> Dict[str, Path]:
     """
     Skull-stripped t1, t1c, t2 and flair of the preop and the followup exam as the
     {modality}_pre_file / {modality}_post_file arguments of register_recurrence, which the
-    four-modality DIRAC model needs.
+    four-modality DIRAC model needs. The ANTs algorithms (LONGITUDINAL_ALGORITHMS) only use
+    the t1c pair.
     """
     files: Dict[str, Path] = {}
     for modality in DIRAC_MODALITIES:
@@ -575,6 +596,15 @@ if __name__ == "__main__":
         help="Patient ids to process (e.g. sub-01). Processes all patients if omitted.",
     )
     parser.add_argument(
+        "-longitudinal_sessions",
+        type=str,
+        nargs="+",
+        default=None,
+        help="Exam directory names (e.g. ses-02) to restrict the longitudinal registration "
+        "step to, e.g. with -longitudinal_registration to recompute single exams. The other "
+        "steps are not restricted. All postop/followup exams if omitted.",
+    )
+    parser.add_argument(
         "-dose_only",
         action="store_true",
         help="Only run the dose map registration, using existing outputs of the other steps.",
@@ -583,7 +613,8 @@ if __name__ == "__main__":
         "-longitudinal_registration",
         action="store_true",
         help="Only recompute the longitudinal (postop/followup t1c to preop) registration of "
-        "every processed postop/followup exam, overwriting existing results, and apply the new "
+        "every processed postop/followup exam (or of -longitudinal_sessions) with its algorithm "
+        "(DIRAC unless listed in LONGITUDINAL_ALGORITHMS), overwriting existing results, and apply the new "
         "transform to the modalities this script warps to preop space (t1c, flair, tissue "
         "probability maps, tumor segmentation, BraTS24 postop segmentation if present, and "
         "dose map). Existing outputs of the other steps are reused.",
@@ -721,6 +752,12 @@ if __name__ == "__main__":
             if timepoint not in ("postop", "followup"):
                 continue
 
+            if (
+                args.longitudinal_sessions is not None
+                and str(dir_name) not in args.longitudinal_sessions
+            ):
+                continue
+
             recurrence_file = RECURRENCE_SCHEMA.format(base_dir=exam_outdir)
             if args.dose_only and not args.longitudinal_registration:
                 continue
@@ -732,11 +769,15 @@ if __name__ == "__main__":
                 logger.info(f"{patient_id}/{dir_name}: recurrence registration already done, skipping.")
                 continue
 
+            # DIRAC (four-modality model: t1, t1c, t2 and flair of both exams) unless the
+            # patient or the exam is listed in LONGITUDINAL_ALGORITHMS.
+            algorithm = longitudinal_algorithm(patient_id, dir_name)
+            logger.info(f"{patient_id}/{dir_name}: longitudinal registration algorithm '{algorithm}'.")
             try:
-                # DIRAC (four-modality model): t1, t1c, t2 and flair of both exams.
                 register_recurrence(
                     recurrence_seg_file=TUMORSEG_SCHEMA.format(base_dir=exam_outdir),
                     outdir=exam_outdir,
+                    registration_algorithm=algorithm,
                     additional_modalities=longitudinal_modalities(exam_outdir),
                     **dirac_modality_files(preop_outdir, exam_outdir),
                 )
